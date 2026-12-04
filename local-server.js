@@ -3,6 +3,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const zlib = require("zlib");
+const { createSeoContent } = require("./seo-content");
 const dns = require("dns").promises;
 const net = require("net");
 const { exec, spawn } = require("child_process");
@@ -4295,8 +4296,10 @@ function jsonLdScript(payload) {
 function dealStructuredData(offer) {
   const dealPath = getOfferDealPath(offer);
   const dealUrl = getAbsoluteUrl(dealPath);
-  const title = hideCouponValue(getDisplayOfferTitle(offer), offer);
-  const description = getStoreOfferDescription(offer, getOfferBrandName(offer));
+  const storeGroup = getCachedOfferGroups().get(getOfferStoreSlug(getOfferBrandName(offer)));
+  const deal = seo().dealContent(offer, seo().displayBrandName(getOfferBrandName(offer), storeGroup?.items || [offer]));
+  const title = deal.headline;
+  const description = deal.summary;
   const validThrough = getValidOfferExpiry(offer) || undefined;
 
   return {
@@ -4464,7 +4467,28 @@ function getStoreOfferDescription(offer, brand) {
   return [...new Set(details)].join(" ");
 }
 
+let seoContentInstance = null;
+function seo() {
+  seoContentInstance ||= createSeoContent({ isUsableCouponCode, hideCouponValue, getOfferLogoHost });
+  return seoContentInstance;
+}
+
+/** Hide exact duplicates (same code, discount, link and title) so a store page does not repeat itself. */
+function dedupeStoreOffers(items) {
+  const seen = new Set();
+  return items.filter((offer) => {
+    const key = [offer.code, offer.discount, offer.link, offer.title].map((value) => String(value || "").trim().toLowerCase()).join("|");
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 function getStoreFaq(group) {
+  return seo().storeFaq(group, seo().storeContent(group, group.store || {}));
+}
+
+function getLegacyStoreFaq(group) {
   const brand = group.brand;
   const codeCount = group.items.filter((offer) => isUsableCouponCode(offer.code)).length;
   const dealCount = group.items.length - codeCount;
@@ -4646,9 +4670,11 @@ function getRelatedStoreGroups(group, limit = 6) {
 function storeStructuredData(group) {
   const storePath = getOfferStorePath(group.brand);
   const storeUrl = getAbsoluteUrl(storePath);
-  const title = `${group.brand} Coupons and Promo Codes`;
-  const category = getStoreCategoryProfile(group);
-  const description = `Compare verified ${group.brand} coupon codes and ${category.toLowerCase()} deals, with source-linked offer details, eligibility notes, and expiration information when supplied.`;
+  const items = dedupeStoreOffers(group.items);
+  const content = seo().storeContent({ ...group, items }, group.store || {});
+  const title = content.metaTitle;
+  const category = content.category || getStoreCategoryProfile(group);
+  const description = content.metaDescription;
   const faqs = getStoreFaq(group);
   const rating = getStoreUserRating(group);
 
@@ -4664,7 +4690,7 @@ function storeStructuredData(group) {
       {
         "@type": "Organization",
         "@id": `${storeUrl}#merchant`,
-        "name": group.brand,
+        "name": content.brand,
         ...(group.store?.sourceUrl ? { "url": group.store.sourceUrl } : {}),
         ...(rating ? {
           "aggregateRating": {
@@ -4695,7 +4721,7 @@ function storeStructuredData(group) {
           {
             "@type": "ListItem",
             "position": 3,
-            "name": group.brand,
+            "name": content.brand,
             "item": storeUrl,
           },
         ],
@@ -4707,7 +4733,7 @@ function storeStructuredData(group) {
         "description": description,
         "url": storeUrl,
         "about": { "@id": `${storeUrl}#merchant` },
-        "keywords": `${group.brand} coupons, ${group.brand} promo codes, ${group.brand} deals, ${category} discounts`,
+        "keywords": `${content.brand} coupons, ${content.brand} promo codes, ${content.brand} deals, ${category} discounts`,
         "isPartOf": {
           "@id": `${siteUrl}/#website`,
         },
@@ -4715,7 +4741,7 @@ function storeStructuredData(group) {
       {
         "@type": "ItemList",
         "@id": `${storeUrl}#offers`,
-        "itemListElement": group.items.map((offer, index) => {
+        "itemListElement": items.map((offer, index) => {
           const validThrough = getValidOfferExpiry(offer);
           return {
             "@type": "ListItem",
@@ -4723,8 +4749,8 @@ function storeStructuredData(group) {
             "item": {
               "@type": "Offer",
               "url": getAbsoluteUrl(getOfferDealPath(offer)),
-              "name": hideCouponValue(String(offer.sourceTitle || offer.title || getDisplayOfferTitle(offer)).trim(), offer),
-              "description": getStoreOfferDescription(offer, group.brand),
+              "name": seo().offerHeadline(offer, content.brand),
+              "description": seo().offerSummary(offer, content.brand, content.domain),
               "category": String(offer.category && !/^other$/i.test(offer.category) ? offer.category : category),
               "availability": "https://schema.org/OnlineOnly",
               "identifier": offer.id,
@@ -7042,23 +7068,33 @@ function regionalRedirectPage(offer) {
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><meta name="robots" content="noindex,nofollow" /><title>Opening product deal | AloCoupon</title><style>body{align-items:center;background:#f4f7f9;color:#18384c;display:flex;font:16px Inter,Arial,sans-serif;justify-content:center;margin:0;min-height:100vh}.box{background:#fff;border:1px solid #dfe7ec;border-radius:10px;box-shadow:0 16px 45px #17384c1a;max-width:560px;padding:34px;text-align:center}.box a{background:#18a86b;border-radius:7px;color:#fff;display:inline-block;font-weight:800;margin:7px;padding:11px 15px;text-decoration:none}.box a.alt{background:#e8f7f1;color:#087a51}</style></head><body><main class="box"><h1>Opening the best available product link…</h1><p>AloCoupon is checking regional availability for this offer.</p><p><a id="primary" href="${escapeHtml(primary)}">Open main offer</a><a class="alt" id="fallback" href="${escapeHtml(fallback)}">Open Vietnam alternative</a></p></main><script>(()=>{const language=String(navigator.language||'').toLowerCase();let zone='';try{zone=Intl.DateTimeFormat().resolvedOptions().timeZone||''}catch{}const vietnam=language==='vi'||language.endsWith('-vn')||zone==='Asia/Ho_Chi_Minh';const target=vietnam?${fallbackJson}:${primaryJson};if(target&&target!=='#')location.replace(target)})();<\/script></body></html>`;
 }
 
+/** Drops site-name suffixes like "Product | Store Name" so product titles read cleanly. */
+function stripPageTitleNoise(value) {
+  const text = String(value || "").replace(/\s+/g, " ").trim();
+  const first = text.split(/\s+[|–—]\s+/)[0].trim();
+  return first.length >= 8 ? first : text;
+}
+
 function dealPage(offer) {
   const affiliateLink = getSafeAffiliateUrl(offer.link);
-  const brand = escapeHtml(getOfferBrandName(offer));
-  const title = escapeHtml(hideCouponValue(getDisplayOfferTitle(offer), offer));
-  const productTitle = escapeHtml(hideCouponValue(offer.sourceTitle || offer.title || getDisplayOfferTitle(offer), offer));
-  const discount = escapeHtml(offer.discount || "Best Deal");
-  const category = escapeHtml(offer.category || "Deal");
+  const storeGroup = getCachedOfferGroups().get(getOfferStoreSlug(getOfferBrandName(offer)));
+  const brandName = seo().displayBrandName(getOfferBrandName(offer), storeGroup?.items || [offer]);
+  const deal = seo().dealContent(offer, brandName);
+  const brand = escapeHtml(brandName);
+  const title = escapeHtml(deal.h1);
+  const productTitle = escapeHtml(stripPageTitleNoise(hideCouponValue(offer.sourceTitle || offer.title || deal.headline, offer)) || deal.headline);
+  const discount = escapeHtml(deal.discount || (deal.hasCode ? "Promo code" : "Deal"));
+  const category = escapeHtml(seo().displayCategory(offer.category, storeGroup?.items || [offer]));
   const validExpiry = getValidOfferExpiry(offer);
-  const expiry = escapeHtml(validExpiry ? `Expires ${new Date(validExpiry).toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" })}` : "Expiry not supplied by source");
+  const expiry = escapeHtml(validExpiry ? `Expires ${new Date(validExpiry).toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" })}` : "No expiry date listed");
   const regionalAvailability = offer.availability === "not-vietnam"
     ? "Main offer unavailable in Vietnam — alternative link enabled"
     : offer.availability === "vietnam" ? "Available in Vietnam only" : "Available globally";
-  const review = escapeHtml(getStoreOfferDescription(offer, getOfferBrandName(offer)));
+  const review = escapeHtml(deal.summary);
   const productImage = escapeHtml(offer.productImage || offer.landingImage || offer.logo || "");
   const fallbackImage = escapeHtml(offer.landingImage || offer.logo || "");
   const sourcePrice = escapeHtml([offer.sourceCurrency, offer.sourcePrice].filter(Boolean).join(" ") || "See current price at store");
-  const merchantDomain = escapeHtml(getOfferLogoHost(offer) || getOfferBrandName(offer));
+  const merchantDomain = escapeHtml(deal.domain || getOfferLogoHost(offer) || brandName);
   const publishedDate = new Date(offer.createdAt || 0);
   const publishedLabel = escapeHtml(Number.isNaN(publishedDate.getTime())
     ? "Recently added"
@@ -7079,8 +7115,12 @@ function dealPage(offer) {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="robots" content="index, follow" />
-  <title>${title} | AloCoupon</title>
-  <meta name="description" content="${review}" />
+  <title>${escapeHtml(deal.metaTitle)}</title>
+  <meta name="description" content="${escapeHtml(deal.metaDescription)}" />
+  <meta property="og:title" content="${escapeHtml(deal.metaTitle)}" />
+  <meta property="og:description" content="${escapeHtml(deal.metaDescription)}" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="${dealUrl}" />
   <meta name="keywords" content="${escapeHtml(`${offer.brand || ''}, ${offer.category || ''}, ${siteSettings.seoKeywords || ''}`)}" />
   <link rel="canonical" href="${dealUrl}" />
   <link rel="alternate" type="application/rss+xml" title="AloCoupon Latest Deals" href="${escapeHtml(getAbsoluteUrl("/rss.xml"))}" />
@@ -7136,7 +7176,7 @@ function dealPage(offer) {
     </div>
   </header>
   <main class="deal-landing">
-    <p class="deal-breadcrumb"><a href="/">Home</a> &nbsp;/&nbsp; <a href="/#deals">Deals</a> &nbsp;/&nbsp; ${productTitle}</p>
+    <p class="deal-breadcrumb"><a href="/">Home</a> &nbsp;/&nbsp; <a href="${storePath}">${brand} coupons</a> &nbsp;/&nbsp; ${title}</p>
     <section class="deal-landing-card">
       <div class="deal-product-visual">
         <div class="deal-product-fallback"${productImage ? " hidden" : ""}>${brand}</div>
@@ -7149,7 +7189,7 @@ function dealPage(offer) {
         <div class="deal-landing-meta">
           <span>${category}</span>
           <span>${expiry}</span>
-          <span>${hasCode ? "Coupon code available" : "Affiliate deal"}</span>
+          <span>${hasCode ? "Promo code" : "No code needed"}</span>
           <span>${escapeHtml(regionalAvailability)}</span>
         </div>
         <div class="deal-price-panel"><div><span>Offer</span><strong>${discount}</strong></div><div><span>Product price</span><strong>${sourcePrice}</strong></div></div>
@@ -7157,7 +7197,7 @@ function dealPage(offer) {
         <div class="deal-landing-code" data-code-output>${hasCode ? "Code hidden until you click Get Code" : "No coupon code needed"}</div>
         <div class="deal-landing-actions">
           <a href="${safeAffiliateLink}"${hasCode ? ` data-offer-id="${offerId}" data-reveal-code="true"` : ""} target="_blank" rel="sponsored noopener">${hasCode ? "Get Code" : "Open Deal"}</a>
-          <a class="secondary" href="${storePath}">Back to ${brand} coupons</a>
+          <a class="secondary" href="${storePath}">See all ${brand} coupons</a>
         </div>
       </div>
     </section>
@@ -7204,7 +7244,9 @@ function storePage(group) {
   const analyticsHead = getGoogleAnalyticsHead(siteSettings);
   const analyticsBody = getGoogleAnalyticsBody(siteSettings);
   const maxOffer = Math.max(0, Number(storeRecord.maxOffer) || 0);
-  const visibleItems = maxOffer ? group.items.slice(0, maxOffer) : group.items;
+  const uniqueItems = dedupeStoreOffers(group.items);
+  const visibleItems = maxOffer ? uniqueItems.slice(0, maxOffer) : uniqueItems;
+  const content = seo().storeContent({ ...group, items: visibleItems }, storeRecord);
   const formatStoreDiscount = (value) => String(value || "Deal").trim()
     .replace(/^([$£€])(\d+(?:\.\d+)?)%\s*off$/i, "$1$2 OFF");
   const getStoreDiscountScore = (value) => {
@@ -7215,26 +7257,25 @@ function storePage(group) {
     if (amount) return Number(amount[1]);
     return text.includes("free") ? 20 : 0;
   };
-  const brand = escapeHtml(group.brand);
+  const brand = escapeHtml(content.brand);
   const storePath = `/store/${encodeURIComponent(storeRecord.slug || getOfferStoreSlug(group.brand))}`;
   const storeUrl = escapeHtml(getAbsoluteUrl(storePath));
-  const categoryProfile = storeRecord.category || getStoreCategoryProfile(group);
-  const merchandiseDescription = getStoreMerchandiseDescription(group, storeRecord);
-  const heroDescription = String(storeRecord.merchandiseDescription || merchandiseDescription).replace(/\s+/g, " ").trim();
-  const description = escapeHtml(storeRecord.metaDescription || merchandiseDescription);
+  const categoryProfile = content.category || storeRecord.category || getStoreCategoryProfile(group);
+  const heroDescription = content.intro;
+  const description = escapeHtml(content.metaDescription);
   const structuredData = jsonLdScript(storeStructuredData(group));
   const codeCount = visibleItems.filter((offer) => isUsableCouponCode(offer.code)).length;
   const dealCount = visibleItems.length - codeCount;
   const primaryOffer = visibleItems.find((offer) => offer.logo) || visibleItems[0] || {};
   const bestOfferItem = [...visibleItems].sort((a, b) => getStoreDiscountScore(b.discount) - getStoreDiscountScore(a.discount))[0];
-  const bestOffer = escapeHtml(formatStoreDiscount(bestOfferItem?.discount || "Best Deal"));
+  const bestOffer = escapeHtml(content.bestLabel || seo().cleanDiscount(bestOfferItem || {}) || (codeCount ? "Promo code" : "Deal"));
   const affiliateLink = escapeHtml(primaryOffer.id ? getOfferRegionalTrackingUrl(primaryOffer) : getAloCouponTrackingUrl(storeRecord.sourceUrl || "#"));
-  const domain = escapeHtml(getOfferLogoHost(primaryOffer));
+  const domain = escapeHtml(content.domain || getOfferLogoHost(primaryOffer));
   const logo = escapeHtml(storeRecord.image || primaryOffer.logo || "");
   const initials = escapeHtml(String(group.brand || "Store").split(/\s+/).filter(Boolean).slice(0, 2).map((word) => word[0]).join("").toUpperCase() || "ST");
   const latestTime = Math.max(...group.items.map((offer) => new Date(offer.createdAt || 0).getTime()).filter(Number.isFinite), 0);
   const updatedLabel = latestTime ? new Date(latestTime).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : "Recently";
-  const aboutCopy = escapeHtml(storeRecord.aboutStore || merchandiseDescription);
+  const aboutCopy = escapeHtml(content.about);
   const merchandiseSourceUrl = escapeHtml(storeRecord.merchandiseSourceUrl || "");
   const merchandiseSourceDate = new Date(storeRecord.merchandiseUpdatedAt || 0);
   const merchandiseSourceLabel = Number.isNaN(merchandiseSourceDate.getTime()) ? "" : merchandiseSourceDate.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
@@ -7244,7 +7285,7 @@ function storePage(group) {
     const lines = block.split(/\n/).map((line) => line.replace(/^(?:Q|A)[:.)-]?\s*/i, '').trim()).filter(Boolean);
     return lines.length > 1 ? { question: lines[0], answer: lines.slice(1).join(' ') } : null;
   }).filter(Boolean);
-  const faqs = customFaqs.length ? customFaqs : getStoreFaq(group);
+  const faqs = customFaqs.length ? customFaqs : seo().storeFaq({ ...group, items: visibleItems }, content);
   const shopperRating = getStoreUserRating(group);
   const externalRating = getStoreRating(group);
   const rating = shopperRating || externalRating;
@@ -7273,19 +7314,20 @@ function storePage(group) {
   const storeSearchData = JSON.stringify(storeSearchItems).replace(/</g, "\\u003c");
   const storeSearchOptions = storeSearchItems.map((item) => `<option value="${escapeHtml(item.name)}"></option>`).join("");
   const faqRows = faqs.map((faq) => `<details><summary>${escapeHtml(faq.question)}</summary><p>${escapeHtml(faq.answer)}</p></details>`).join("");
-  const relatedStoreLinks = getRelatedStoreGroups(group).map((related) => `<a href="${escapeHtml(getOfferStorePath(related.brand))}">${escapeHtml(related.brand)} coupons <span>${related.items.length} offers</span></a>`).join("");
+  const relatedStoreLinks = getRelatedStoreGroups(group).map((related) => `<a href="${escapeHtml(getOfferStorePath(related.brand))}">${escapeHtml(seo().displayBrandName(related.brand, related.items))} coupons <span>${related.items.length} ${related.items.length === 1 ? "offer" : "offers"}</span></a>`).join("");
   const verifiedMerchandiseItems = (Array.isArray(storeRecord.merchandiseItems) ? storeRecord.merchandiseItems : []).slice(0, 8);
   const productCoverage = verifiedMerchandiseItems.map((item) => `<li><strong>${escapeHtml(item)}</strong><span>Official store data</span></li>`).join("");
   const offerRows = visibleItems.map((offer) => {
-    const sourceTitle = hideCouponValue(offer.sourceTitle || offer.title || getDisplayOfferTitle(offer), offer);
-    const sourceSummary = getStoreOfferDescription(offer, group.brand);
-    const title = escapeHtml(sourceTitle);
-    const summary = escapeHtml(sourceSummary);
-    const discount = escapeHtml(formatStoreDiscount(offer.discount));
+    const title = escapeHtml(seo().offerHeadline(offer, content.brand));
+    const summary = escapeHtml(seo().offerSummary(offer, content.brand, content.domain, content.source));
+    const discount = escapeHtml(seo().cleanDiscount(offer) || (isUsableCouponCode(offer.code) ? "Code" : "Deal"));
     const hasCode = isUsableCouponCode(offer.code);
     const typeLabel = hasCode ? "Coupon code" : "Online deal";
     const validExpiry = getValidOfferExpiry(offer);
-    const expiry = escapeHtml(validExpiry ? `Expires ${new Date(validExpiry).toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" })}` : "Expiry not supplied by source");
+    const addedDate = new Date(offer.createdAt || 0);
+    const expiry = escapeHtml(validExpiry
+      ? `Expires ${new Date(validExpiry).toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" })}`
+      : Number.isNaN(addedDate.getTime()) || !addedDate.getTime() ? "" : `Added ${addedDate.toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" })}`);
     const safeLink = escapeHtml(getOfferRegionalTrackingUrl(offer));
     const offerId = escapeHtml(offer.id);
     const detailPath = escapeHtml(getOfferDealPath(offer));
@@ -7297,7 +7339,7 @@ function storePage(group) {
           <div class="brand-offer-meta">Verified ${hasCode ? "Code" : "Deal"}</div>
           <h2>${title}</h2>
           <p>${summary}</p>
-          <small class="brand-source-note">Source: original product link${sourcePrice ? ` &middot; ${sourcePrice}` : ""} &middot; ${expiry}</small>
+          <small class="brand-source-note">${[sourcePrice ? `Price ${sourcePrice}` : "", expiry].filter(Boolean).join(" &middot; ")}</small>
           <a class="brand-offer-details" href="${detailPath}">View offer details</a>
         </div>
         <div class="brand-offer-side${hasCode ? " has-code" : ""}">
@@ -7313,10 +7355,13 @@ function storePage(group) {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="robots" content="index, follow" />
-  <title>${escapeHtml(storeRecord.metaTitle || `${group.brand} Coupons and Promo Codes | AloCoupon`)}</title>
+  <title>${escapeHtml(content.metaTitle)}</title>
   <meta name="description" content="${description}" />
-  <meta name="keywords" content="${escapeHtml(storeRecord.metaKeywords || `${group.brand} coupons, ${group.brand} promo codes, ${group.brand} deals, ${categoryProfile} discounts`)}" />
-  <meta property="og:title" content="${brand} Coupons and Promo Codes" />
+  <meta name="keywords" content="${escapeHtml(storeRecord.metaKeywords || `${content.brand} coupons, ${content.brand} promo codes, ${content.brand} discount codes, ${content.brand} deals`)}" />
+  <meta property="og:title" content="${escapeHtml(content.metaTitle)}" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="AloCoupon" />
+  ${logo && /^https?:|^\//.test(storeRecord.image || primaryOffer.logo || "") ? `<meta property="og:image" content="${escapeHtml(getAbsoluteAssetUrl(storeRecord.image || primaryOffer.logo))}" />` : ""}
   <meta property="og:description" content="${description}" />
   <meta property="og:url" content="${storeUrl}" />
   <link rel="canonical" href="${storeUrl}" />
@@ -7349,6 +7394,7 @@ function storePage(group) {
     .brand-hero-main > div { min-width: 0; }
     .brand-page h1 { color: var(--store-navy); font-size: clamp(1.8rem, 4vw, 2.75rem); letter-spacing: -.04em; line-height: 1.08; margin: 0 0 9px; overflow-wrap: anywhere; }
     .brand-domain { color: #738491; font-size: .86rem; margin: 0 0 12px; }
+    .brand-updated { color: #6b7c88; font-size: .8rem; font-weight: 700; margin: -2px 0 12px; }
     .brand-copy { color: var(--store-muted); font-size: .94rem; line-height: 1.65; margin: 0; max-width: 680px; }
     .brand-best-box { background: #113b52; border-radius: 17px; color: #fff; padding: 20px; text-align: center; }
     .brand-best-box span { color: #b9d5e2; display: block; font-size: .7rem; font-weight: 900; letter-spacing: .08em; text-transform: uppercase; }
@@ -7621,26 +7667,26 @@ function storePage(group) {
           <a class="store-rate-button" href="#store-rating">Rate it</a>
         </div>
         <div class="brand-best-box">
-          <a href="${affiliateLink}" rel="sponsored noopener">Get Coupon Alert</a>
+          <a href="${affiliateLink}" target="_blank" rel="sponsored noopener">Shop ${brand}</a>
         </div>
           </div>
         </section>
         <section class="store-stats-card">
-          <strong>${codeCount} ${codeCount === 1 ? "Coupon" : "Coupons"}, ${group.items.length} Verified ${group.items.length === 1 ? "Coupon" : "Coupons"}</strong>
+          <strong>${visibleItems.length} ${brand} ${visibleItems.length === 1 ? "offer" : "offers"}</strong>
           <div><span>Coupon Codes</span><b>${codeCount}</b></div>
           <div><span>Deals</span><b>${dealCount}</b></div>
           <div><span>Best Offer</span><b>${bestOffer}</b></div>
         </section>
       </aside>
       <section class="store-reference-content">
-        <h1>${brand} Coupons and Promo Codes</h1>
+        <h1>${brand} Coupon Codes &amp; Promo Codes</h1>
+        <p class="brand-updated">Updated ${escapeHtml(updatedLabel)} &middot; ${escapeHtml(content.period)}</p>
         <p class="brand-copy">${escapeHtml(heroDescription)}</p>
     <div class="brand-offers-head">
-      <div><h2>Today's best ${brand} offers</h2><p>Every code and deal is reviewed before it appears here.</p></div>
+      <div><h2>${brand} coupons and deals for ${escapeHtml(content.period)}</h2><p>${content.bestLabel ? `Best offer today: ${escapeHtml(content.bestLabel)}. ` : ""}Codes and deals are reviewed before they appear here.</p></div>
       <div class="brand-offer-tools">
         <input class="brand-offer-search" type="search" placeholder="Search offers..." aria-label="Search store offers" />
-        <button class="brand-filter is-active" type="button" data-filter="all">All (${group.items.length})</button>
-        <button class="brand-filter" type="button" data-filter="verified">Verified (${group.items.length})</button>
+        <button class="brand-filter is-active" type="button" data-filter="all">All (${visibleItems.length})</button>
         <button class="brand-filter" type="button" data-filter="code">Codes (${codeCount})</button>
         <button class="brand-filter" type="button" data-filter="deal">Deals (${dealCount})</button>
       </div>
@@ -7650,31 +7696,31 @@ function storePage(group) {
     </section>
     <p class="brand-empty" hidden>No offers match your search.</p>
     <section class="store-about-card">
-      <h2>About store</h2>
+      <h2>About ${brand}</h2>
       <div class="store-about-body">
-      <h3>About ${brand}</h3>
+      <h3>What is ${brand}?</h3>
       <p>${aboutCopy}</p>
-      ${merchandiseSourceUrl ? `<small class="store-merchandise-source">Source: <a href="${merchandiseSourceUrl}" target="_blank" rel="noopener nofollow">official store website</a>${merchandiseSourceLabel ? ` &middot; extracted ${escapeHtml(merchandiseSourceLabel)}` : ""}</small>` : `<small class="store-merchandise-source">No verified merchandise source is currently available.</small>`}
-      <p>Based on the offers currently available through AloCoupon, ${brand} is listed in <strong>${storeCategory}</strong>. This page contains ${codeCount} coupon ${codeCount === 1 ? "code" : "codes"} and ${dealCount} code-free ${dealCount === 1 ? "deal" : "deals"}. The strongest listed saving is ${bestOffer}, and the records were last checked on ${updatedLabel}. The merchant domain connected to these offers is ${domain}.</p>
+      ${merchandiseSourceUrl ? `<small class="store-merchandise-source">Source: <a href="${merchandiseSourceUrl}" target="_blank" rel="noopener nofollow">official store website</a>${merchandiseSourceLabel ? ` &middot; extracted ${escapeHtml(merchandiseSourceLabel)}` : ""}</small>` : ""}
+      <p>${brand} is listed under <strong>${storeCategory}</strong> on AloCoupon. ${escapeHtml(content.countsSentence)} Offers on this page were last updated on ${escapeHtml(updatedLabel)} and link directly to ${domain}.</p>
       ${productCoverage ? `<h3>Products found in official catalog data</h3><ul class="store-product-coverage">${productCoverage}</ul>` : ""}
-      <h3>How AloCoupon verifies ${brand} offers</h3>
-      <p>Each offer keeps its original destination URL and source wording. AloCoupon separates coupon codes from automatic deals, records the advertised saving, and displays a confirmed expiration date only when the source data supplies a valid date. If a date is missing, the page says “Expiry not provided” instead of using an unsupported countdown label.</p>
-      <h3>What to check before buying</h3>
-      <p>Open the original product page and confirm eligible items, minimum-spend rules, regional restrictions, shipping costs, exclusions, and the final checkout total. Prices and availability can change after AloCoupon's last check, so the merchant checkout remains the final source for purchase terms.</p>
+      <h3>How we check ${brand} offers</h3>
+      <p>Every ${brand} code and deal links to the official ${domain} website. We list promo codes and no-code deals separately, show the saving each one offers, and show an expiry date when the store gives one.</p>
+      <h3>Tips to save more at ${brand}</h3>
+      <p>Compare the offers above and use the one with the biggest saving for your cart. Check minimum order values, excluded items and shipping costs on ${domain}, and confirm the discount appears in your cart before you pay.</p>
       </div>
     </section>
     <section class="store-how-card">
       <h2>How to apply ${brand} coupon codes</h2>
       ${howToApplyCopy ? `<p>${howToApplyCopy}</p>` : ''}
       <div class="store-steps">
-        <article><b>1</b><h3>Choose an offer</h3><p>Select a verified deal or coupon that matches the product you want.</p></article>
-        <article><b>2</b><h3>Open the original link</h3><p>Click Get Deal or Get Code to continue to the original product page.</p></article>
-        <article><b>3</b><h3>Apply and verify</h3><p>Enter the copied code at checkout and confirm the final price before ordering.</p></article>
+        <article><b>1</b><h3>Pick an offer</h3><p>Choose the ${brand} code or deal with the saving you want.</p></article>
+        <article><b>2</b><h3>Get the code</h3><p>Click Get Code to copy it, or Get Deal to open the offer. ${domain} opens in a new tab.</p></article>
+        <article><b>3</b><h3>Apply at checkout</h3><p>Paste the code into the promo code box and check the discount before you pay.</p></article>
       </div>
     </section>
     <section class="store-faq-card" id="store-faq">
       <h2>${brand} coupon FAQ</h2>
-      <p>These answers reflect the ${group.items.length} offers and expiration fields currently stored for ${brand}.</p>
+      <p>Quick answers about saving at ${brand} with the ${visibleItems.length} ${visibleItems.length === 1 ? "offer" : "offers"} on this page.</p>
       <div class="store-faq-list">${faqRows}</div>
     </section>
     <section class="store-rating-card" id="store-rating" data-store-slug="${ratingStoreSlug}">

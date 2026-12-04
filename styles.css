@@ -316,7 +316,7 @@ textarea {
   color: var(--white);
   background:
     linear-gradient(90deg, rgba(10, 18, 30, 0.94) 0%, rgba(16, 24, 40, 0.8) 42%, rgba(16, 24, 40, 0.42) 100%),
-    url("assets/affiliate-hero.png") center / cover;
+    url("assets/affiliate-hero.webp") center / cover;
   border-bottom: 1px solid var(--line);
 }
 
@@ -3218,7 +3218,7 @@ h3 {
     padding: 48px 0 34px;
     background:
       linear-gradient(90deg, rgba(10, 18, 30, 0.94) 0%, rgba(16, 24, 40, 0.84) 100%),
-      url("assets/affiliate-hero.png") 58% center / cover;
+      url("assets/affiliate-hero.webp") 58% center / cover;
   }
 
   .hero-inner {

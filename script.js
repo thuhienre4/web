@@ -3749,7 +3749,8 @@ function getStoreInitials(name) {
 function getBrandMark(item, initials, small = false) {
   const logo = String(item?.logo || "");
   const isSafeLogo = /^data:image\/(?:png|jpeg|webp|gif);base64,[a-z0-9+/]+=*$/i.test(logo)
-    || /^\/assets\/brand-logos\/[a-z0-9._-]+$/i.test(logo);
+    || /^\/assets\/brand-logos\/[a-z0-9._-]+$/i.test(logo)
+    || /^\/media\/offer-assets\/(?:logo|product)-[a-f0-9]{24}\.(?:png|jpe?g|webp|gif|avif|ico)$/i.test(logo);
   if (isSafeLogo) {
     return `<img class="brand-logo${small ? " small" : ""}" src="${logo}" alt="" loading="lazy" decoding="async" />`;
   }
@@ -4064,8 +4065,8 @@ function renderFeaturePost(items) {
     const brand = getOfferBrandName(item);
     const title = item.sourceTitle || getDisplayOfferTitle(item);
     const summary = getOfferSummary(item);
-    const imageSource = item.productImage || item.landingImage || item.logo || "assets/affiliate-hero.png";
-    const fallbackSource = item.landingImage || item.logo || "assets/affiliate-hero.png";
+    const imageSource = item.productImage || item.landingImage || item.logo || "assets/affiliate-hero.webp";
+    const fallbackSource = item.landingImage || item.logo || "assets/affiliate-hero.webp";
     const detailLink = getOfferDealUrl(item);
     const affiliateLink = getAloCouponAffiliateUrl(item.link, item);
     const usesLogo = Boolean(item.logo && imageSource === item.logo);

@@ -2,6 +2,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const zlib = require("zlib");
 const dns = require("dns").promises;
 const net = require("net");
 const { exec, spawn } = require("child_process");
@@ -2830,7 +2831,8 @@ function ensureDataFile() {
   fs.mkdirSync(offerAssetsDir, { recursive: true });
   if (!fs.existsSync(offersFile)) {
     fs.writeFileSync(offersFile, JSON.stringify(starterOffers, null, 2));
-  } else if (starterOffers.length) {
+  } else if (starterOffers.length && fs.statSync(offersFile).size < 64) {
+    // Only small files can be empty arrays; skip re-parsing the full offers file on every call.
     const currentOffers = readJsonArrayFile(offersFile);
     if (!currentOffers.length) {
       fs.writeFileSync(offersFile, JSON.stringify(starterOffers, null, 2));
@@ -2928,10 +2930,7 @@ function renderHomePageHtml() {
   const title = escapeHtml(settings.seoTitle || defaultSiteSettings.seoTitle);
   const description = escapeHtml(settings.seoDescription || defaultSiteSettings.seoDescription);
   const keywords = escapeHtml(settings.seoKeywords || defaultSiteSettings.seoKeywords);
-  let html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
-  const publicAssetVersion = '20260818-feature-product-details';
-  html = html.replace(/styles\.css(?:\?v=[^"']*)?/g, `styles.css?v=${publicAssetVersion}`);
-  html = html.replace(/script\.js(?:\?v=[^"']*)?/g, `script.js?v=${publicAssetVersion}`);
+  let html = withAssetVersions(fs.readFileSync(path.join(root, 'index.html'), 'utf8'));
   html = html.replace(/<title>[\s\S]*?<\/title>/i, `<title>${title}</title>`);
   html = html.replace(/<meta\s+name="description"[\s\S]*?\/>/i, `<meta name="description" content="${description}" />`);
   html = html.replace(/<meta\s+property="og:title"[^>]*\/>/i, `<meta property="og:title" content="${title}" />`);
@@ -2987,17 +2986,94 @@ function writeProjects(projects) {
   fs.writeFileSync(projectsFile, JSON.stringify(projects, null, 2));
 }
 
-function readOffers() {
-  ensureDataFile();
+// Inline base64 images inside offers.json made /api/offers ~20 MB. Store them as files
+// under data/offer-assets and reference them by URL (served with immutable caching).
+const inlineOfferImagePattern = /^data:image\/(png|jpeg|webp|gif);base64,([a-z0-9+/]+={0,2})$/i;
+
+function externalizeInlineImage(value, kind) {
+  if (typeof value !== "string" || !value.startsWith("data:image/")) return value;
+  const match = value.match(inlineOfferImagePattern);
+  if (!match) return value;
+  const bytes = Buffer.from(match[2], "base64");
+  if (!bytes.length) return value;
+  const extension = match[1].toLowerCase() === "jpeg" ? "jpg" : match[1].toLowerCase();
+  const hash = crypto.createHash("sha256").update(bytes).digest("hex").slice(0, 24);
+  const fileName = `${kind}-${hash}.${extension}`;
+  const filePath = path.join(offerAssetsDir, fileName);
+  fs.mkdirSync(offerAssetsDir, { recursive: true });
+  if (!fs.existsSync(filePath)) fs.writeFileSync(filePath, bytes);
+  return `/media/offer-assets/${fileName}`;
+}
+
+function externalizeOfferImages(offers) {
+  let changed = false;
+  const next = offers.map((offer) => {
+    if (!offer || typeof offer !== "object") return offer;
+    const logo = externalizeInlineImage(offer.logo, "logo");
+    const productImage = externalizeInlineImage(offer.productImage, "product");
+    const landingImage = externalizeInlineImage(offer.landingImage, "product");
+    if (logo === offer.logo && productImage === offer.productImage && landingImage === offer.landingImage) return offer;
+    changed = true;
+    return { ...offer, logo, productImage, landingImage };
+  });
+  return { offers: next, changed };
+}
+
+let offersCache = null; // { key, offers, publicPayload }
+
+function getOffersFileKey() {
+  try {
+    const stat = fs.statSync(offersFile);
+    return `${stat.mtimeMs}:${stat.size}`;
+  } catch {
+    return "missing";
+  }
+}
+
+function loadOffersUncached() {
   try {
     const parsed = JSON.parse(fs.readFileSync(offersFile, "utf8").replace(/^\uFEFF/, ""));
     if (Array.isArray(parsed) && parsed.length) {
-      return applyExtractedBrandLogos(normalizeOffers(parsed));
+      const { offers: externalized, changed } = externalizeOfferImages(parsed);
+      if (changed) {
+        const backupFile = path.join(dataDir, "offers.before-image-migration.json");
+        if (!fs.existsSync(backupFile)) fs.copyFileSync(offersFile, backupFile);
+        fs.writeFileSync(offersFile, JSON.stringify(externalized, null, 2));
+        console.log("Migrated inline offer images to /media/offer-assets (backup: offers.before-image-migration.json)");
+      }
+      return applyExtractedBrandLogos(normalizeOffers(externalized));
     }
-    return applyExtractedBrandLogos(normalizeOffers(starterOffers));
-  } catch {
-    return applyExtractedBrandLogos(normalizeOffers(starterOffers));
+  } catch (error) {
+    if (error?.code !== "ENOENT" && !(error instanceof SyntaxError)) console.error("readOffers failed:", error.message);
   }
+  return applyExtractedBrandLogos(normalizeOffers(starterOffers));
+}
+
+function getCachedOffers() {
+  ensureDataFile();
+  const key = getOffersFileKey();
+  if (!offersCache || offersCache.key !== key) {
+    const offers = loadOffersUncached();
+    offersCache = { key: getOffersFileKey(), offers, publicPayload: null };
+  }
+  return offersCache;
+}
+
+function readOffers() {
+  // Return a copy so callers can mutate freely without corrupting the cache.
+  return structuredClone(getCachedOffers().offers);
+}
+
+function getPublicOffersPayload() {
+  const cache = getCachedOffers();
+  if (!cache.publicPayload) {
+    const raw = Buffer.from(JSON.stringify(cache.offers.map((offer) => {
+      const { code, ...publicOffer } = offer;
+      return { ...publicOffer, hasCode: isUsableCouponCode(code) };
+    })));
+    cache.publicPayload = { raw, etag: `"o-${crypto.createHash("sha1").update(raw).digest("hex").slice(0, 20)}"` };
+  }
+  return cache.publicPayload;
 }
 
 function readBrandLogoManifest() {
@@ -3052,7 +3128,8 @@ function applyExtractedBrandLogos(offers) {
 
 function writeOffers(offers) {
   ensureDataFile();
-  fs.writeFileSync(offersFile, JSON.stringify(normalizeOffers(offers), null, 2));
+  fs.writeFileSync(offersFile, JSON.stringify(normalizeOffers(externalizeOfferImages(offers).offers), null, 2));
+  offersCache = null;
 }
 
 function getStoreSourceUrl(offer) {
@@ -3148,8 +3225,32 @@ function normalizeStore(input, existing = null) {
   };
 }
 
-function readStores() {
+let storesCache = null; // { key, stores }
+
+function getStoresFileKey() {
+  try {
+    const stat = fs.statSync(storesFile);
+    return `${stat.mtimeMs}:${stat.size}|${getOffersFileKey()}`;
+  } catch {
+    return `missing|${getOffersFileKey()}`;
+  }
+}
+
+function getCachedStores() {
   ensureDataFile();
+  const key = getStoresFileKey();
+  if (!storesCache || storesCache.key !== key) {
+    const stores = readStoresUncached();
+    storesCache = { key: getStoresFileKey(), stores };
+  }
+  return storesCache.stores;
+}
+
+function readStores() {
+  return structuredClone(getCachedStores());
+}
+
+function readStoresUncached() {
   const existing = readJsonArrayFile(storesFile);
   const bySlug = new Map(existing.map((store) => [slugify(store.slug || store.name), store]));
   let changed = false;
@@ -3165,6 +3266,16 @@ function readStores() {
       if (!current[field] && derived[field]) { current[field] = derived[field]; changed = true; }
     }
   });
+  existing.forEach((store) => {
+    if (!store || typeof store !== "object") return;
+    const image = externalizeInlineImage(store.image, "logo");
+    const productImage = externalizeInlineImage(store.productImage, "product");
+    if (image !== store.image || productImage !== store.productImage) {
+      store.image = image;
+      store.productImage = productImage;
+      changed = true;
+    }
+  });
   if (changed) fs.writeFileSync(storesFile, JSON.stringify(existing, null, 2));
   return existing.map((store) => {
     try { return normalizeStore(store, store); } catch { return null; }
@@ -3176,6 +3287,7 @@ function writeStores(stores) {
   const ids = new Set(stores.map((store) => store.id));
   const tombstones = readJsonArrayFile(storesFile).filter((store) => store.deleted && !ids.has(store.id));
   fs.writeFileSync(storesFile, JSON.stringify([...stores, ...tombstones], null, 2));
+  storesCache = null;
 }
 
 function readAdminCategoryPreferences() {
@@ -3287,16 +3399,98 @@ function isEmailAllowed(email) {
   return readAllowedAdminEmails().includes(normalizeEmail(email));
 }
 
+// ---- Performance helpers: compression, asset versioning, conditional requests ----
+const compressibleTypePattern = /^(?:text\/|application\/(?:json|javascript|xml|rss\+xml|manifest\+json)|image\/svg\+xml)/i;
+
+function pickEncoding(res) {
+  const accept = String(res.__acceptEncoding || "");
+  if (/\bbr\b/i.test(accept)) return "br";
+  if (/\bgzip\b/i.test(accept)) return "gzip";
+  return "";
+}
+
+function compressBuffer(buffer, encoding) {
+  if (encoding === "br") {
+    return zlib.brotliCompressSync(buffer, {
+      params: {
+        [zlib.constants.BROTLI_PARAM_QUALITY]: buffer.length > 1_000_000 ? 4 : 6,
+        [zlib.constants.BROTLI_PARAM_SIZE_HINT]: buffer.length,
+      },
+    });
+  }
+  return zlib.gzipSync(buffer, { level: 6 });
+}
+
+const assetVersionCache = new Map();
+function getAssetVersion(fileName) {
+  const filePath = path.join(root, fileName);
+  try {
+    const stat = fs.statSync(filePath);
+    const cached = assetVersionCache.get(fileName);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.version;
+    const version = crypto.createHash("sha1").update(fs.readFileSync(filePath)).digest("hex").slice(0, 12);
+    assetVersionCache.set(fileName, { mtimeMs: stat.mtimeMs, size: stat.size, version });
+    return version;
+  } catch {
+    return "1";
+  }
+}
+
+function withAssetVersions(html) {
+  return String(html)
+    .replace(/(["'(\/])styles\.css(?:\?v=[^"')]*)?(?=["')])/g, (_, lead) => `${lead}styles.css?v=${getAssetVersion("styles.css")}`)
+    .replace(/(["'(\/])script\.js(?:\?v=[^"')]*)?(?=["')])/g, (_, lead) => `${lead}script.js?v=${getAssetVersion("script.js")}`);
+}
+
 function send(res, status, body, contentType = "text/plain; charset=utf-8", headers = {}) {
-  res.writeHead(status, {
+  let payload = body;
+  if (/^text\/html/i.test(contentType) && typeof payload === "string" && payload) payload = withAssetVersions(payload);
+  const finalHeaders = {
     "Content-Type": contentType,
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "strict-origin-when-cross-origin",
     "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
     "X-Frame-Options": "SAMEORIGIN",
     ...headers,
-  });
-  res.end(body);
+  };
+  const encoding = pickEncoding(res);
+  const size = typeof payload === "string" ? Buffer.byteLength(payload) : (payload?.length || 0);
+  if (encoding && size > 1024 && compressibleTypePattern.test(contentType) && !finalHeaders["Content-Encoding"]) {
+    payload = compressBuffer(Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload)), encoding);
+    finalHeaders["Content-Encoding"] = encoding;
+    finalHeaders["Vary"] = "Accept-Encoding";
+  }
+  res.writeHead(status, finalHeaders);
+  if (res.__isHead) res.end();
+  else res.end(payload);
+}
+
+function sendPrecompressed(req, res, entry, contentType, headers = {}) {
+  // entry: { etag, raw: Buffer, gzip?: Buffer, br?: Buffer }
+  const finalHeaders = {
+    "Content-Type": contentType,
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Vary": "Accept-Encoding",
+    ...headers,
+  };
+  if (entry.etag) finalHeaders.ETag = entry.etag;
+  if (entry.etag && String(req.headers["if-none-match"] || "").split(/\s*,\s*/).includes(entry.etag)) {
+    res.writeHead(304, finalHeaders);
+    res.end();
+    return;
+  }
+  const encoding = entry.raw.length > 1024 && compressibleTypePattern.test(contentType) ? pickEncoding(res) : "";
+  let payload = entry.raw;
+  if (encoding) {
+    entry[encoding] ||= compressBuffer(entry.raw, encoding);
+    payload = entry[encoding];
+    finalHeaders["Content-Encoding"] = encoding;
+  }
+  finalHeaders["Content-Length"] = payload.length;
+  res.writeHead(200, finalHeaders);
+  if (req.method === "HEAD") res.end();
+  else res.end(payload);
 }
 
 function sendJson(res, status, payload) {
@@ -4177,13 +4371,22 @@ function groupOffersByBrand(items) {
 
 function findStoreGroupBySlug(slug) {
   const normalizedSlug = slugify(slug);
-  const store = readStores().find((item) => item.slug === normalizedSlug && item.approved) || null;
-  const offers = readOffers();
-  const groups = groupOffersByBrand(offers);
-  const storeItems = store ? offers.filter((offer) => String(offer.brand || '').trim().toLowerCase() === String(store.sourceBrand || store.name).trim().toLowerCase()) : [];
-  const group = storeItems.length ? { brand: store.name, items: storeItems } : groups.get(normalizedSlug);
-  if (group) group.store = store;
-  return group;
+  const cachedStore = getCachedStores().find((item) => item.slug === normalizedSlug && item.approved);
+  const store = cachedStore ? structuredClone(cachedStore) : null;
+  const offers = getCachedOffers().offers;
+  const storeBrand = store ? String(store.sourceBrand || store.name).trim().toLowerCase() : "";
+  const storeItems = store ? offers.filter((offer) => String(offer.brand || '').trim().toLowerCase() === storeBrand) : [];
+  const cachedGroup = storeItems.length ? null : getCachedOfferGroups().get(normalizedSlug);
+  const source = storeItems.length ? { brand: store.name, items: storeItems } : cachedGroup;
+  if (!source) return source;
+  // Copy so per-request changes never leak into the shared cache.
+  return { brand: source.brand, items: structuredClone(source.items), store };
+}
+
+function getCachedOfferGroups() {
+  const cache = getCachedOffers();
+  if (!cache.groups) cache.groups = groupOffersByBrand(cache.offers);
+  return cache.groups;
 }
 
 function getValidOfferExpiry(offer) {
@@ -4432,7 +4635,7 @@ function renderStoreStars(rating, compact = false) {
 
 function getRelatedStoreGroups(group, limit = 6) {
   const category = getStoreCategoryProfile(group);
-  return [...groupOffersByBrand(readOffers()).values()]
+  return [...getCachedOfferGroups().values()]
     .filter((candidate) => getOfferStoreSlug(candidate.brand) !== getOfferStoreSlug(group.brand))
     .map((candidate) => ({ candidate, sameCategory: getStoreCategoryProfile(candidate) === category }))
     .sort((a, b) => Number(b.sameCategory) - Number(a.sameCategory) || b.candidate.items.length - a.candidate.items.length)
@@ -6731,25 +6934,67 @@ function serveStatic(req, res, pathname) {
     }
 
     const extension = path.extname(filePath).toLowerCase();
-    const cacheControl = extension === ".html"
-      ? "no-cache, must-revalidate"
-      : [".css", ".js"].includes(extension)
-        ? "no-cache, must-revalidate"
-        : "public, max-age=86400";
-    res.writeHead(200, {
-      "Content-Type": types[extension] || "application/octet-stream",
-      "Cache-Control": cacheControl,
-      "X-Content-Type-Options": "nosniff",
-      "Referrer-Policy": "strict-origin-when-cross-origin",
+    const contentType = types[extension] || "application/octet-stream";
+    const securityHeaders = {
       "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
       "X-Frame-Options": "SAMEORIGIN",
-    });
+    };
+
     if (safePath === '/index.html') {
-      res.end(renderHomePageHtml());
+      const raw = Buffer.from(renderHomePageHtml());
+      const etag = `"h-${crypto.createHash("sha1").update(raw).digest("hex").slice(0, 20)}"`;
+      sendPrecompressed(req, res, { raw, etag }, contentType, { ...securityHeaders, "Cache-Control": "no-cache" });
       return;
     }
-    fs.createReadStream(filePath).pipe(res);
+
+    const requestedVersion = new URL(req.url, "http://localhost").searchParams.get("v");
+    const fileName = path.relative(root, filePath).replace(/\\/g, "/");
+    const isVersionedAsset = [".css", ".js"].includes(extension) && requestedVersion && requestedVersion === getAssetVersion(fileName);
+    const cacheControl = isVersionedAsset
+      ? "public, max-age=31536000, immutable"
+      : [".html", ".css", ".js", ".json", ".webmanifest"].includes(extension)
+        ? "no-cache"
+        : "public, max-age=604800, stale-while-revalidate=86400";
+
+    if (compressibleTypePattern.test(contentType) && stat.size < 5 * 1024 * 1024) {
+      sendPrecompressed(req, res, getStaticFileEntry(filePath, stat), contentType, { ...securityHeaders, "Cache-Control": cacheControl });
+      return;
+    }
+
+    const etag = `"f-${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+    const headers = {
+      "Content-Type": contentType,
+      "Cache-Control": cacheControl,
+      "ETag": etag,
+      "Last-Modified": stat.mtime.toUTCString(),
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "strict-origin-when-cross-origin",
+      ...securityHeaders,
+    };
+    if (String(req.headers["if-none-match"] || "").split(/\s*,\s*/).includes(etag)) {
+      res.writeHead(304, headers);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { ...headers, "Content-Length": stat.size });
+    if (req.method === "HEAD") res.end();
+    else fs.createReadStream(filePath).pipe(res);
   });
+}
+
+const staticFileCache = new Map();
+function getStaticFileEntry(filePath, stat) {
+  const cached = staticFileCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached;
+  const raw = fs.readFileSync(filePath);
+  const entry = {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    raw,
+    etag: `"s-${crypto.createHash("sha1").update(raw).digest("hex").slice(0, 20)}"`,
+  };
+  staticFileCache.set(filePath, entry);
+  return entry;
 }
 
 function handleAffiliateRedirect(url, res) {
@@ -7004,11 +7249,22 @@ function storePage(group) {
   const externalRating = getStoreRating(group);
   const rating = shopperRating || externalRating;
   const ratingStoreSlug = escapeHtml(storeRecord.slug || getOfferStoreSlug(group.brand));
-  const approvedStores = readStores().filter((item) => item.approved);
+  const approvedStores = getCachedStores().filter((item) => item.approved);
   const storeSearchMap = new Map();
-  Array.from(groupOffersByBrand(readOffers()).values()).forEach((offerGroup) => {
+  const approvedBySlug = new Map();
+  const approvedByBrand = new Map();
+  approvedStores.forEach((item) => {
+    if (!approvedBySlug.has(item.slug)) approvedBySlug.set(item.slug, item);
+    const brandKey = String(item.sourceBrand || item.name).trim().toLowerCase();
+    if (!approvedByBrand.has(brandKey)) approvedByBrand.set(brandKey, item);
+  });
+  const approvedOrder = new Map(approvedStores.map((item, index) => [item, index]));
+  Array.from(getCachedOfferGroups().values()).forEach((offerGroup) => {
     const defaultSlug = getOfferStoreSlug(offerGroup.brand);
-    const record = approvedStores.find((item) => item.slug === defaultSlug || String(item.sourceBrand || item.name).trim().toLowerCase() === String(offerGroup.brand).trim().toLowerCase());
+    // Same result as the original linear .find(): earliest approved store matching slug or brand.
+    const bySlug = approvedBySlug.get(defaultSlug);
+    const byBrand = approvedByBrand.get(String(offerGroup.brand).trim().toLowerCase());
+    const record = bySlug && byBrand ? (approvedOrder.get(bySlug) <= approvedOrder.get(byBrand) ? bySlug : byBrand) : (bySlug || byBrand);
     const slug = record?.slug || defaultSlug;
     const name = record?.name || offerGroup.brand;
     storeSearchMap.set(slug, { name, slug, keywords: `${name} ${offerGroup.brand} ${slug}`.toLowerCase() });
@@ -7681,6 +7937,8 @@ async function prepareBatchOffers(rawItems, { autoExtract = true } = {}) {
 }
 
 const server = http.createServer(async (req, res) => {
+  res.__acceptEncoding = req.headers["accept-encoding"] || "";
+  res.__isHead = req.method === "HEAD";
   try {
     const url = new URL(req.url, `http://${host}:${port}`);
 
@@ -7838,11 +8096,13 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/api/offers") {
-      const offers = readOffers();
-      sendJson(res, 200, isAuthenticated(req) ? offers : offers.map((offer) => {
-        const { code, ...publicOffer } = offer;
-        return { ...publicOffer, hasCode: isUsableCouponCode(code) };
-      }));
+      if (isAuthenticated(req)) {
+        sendJson(res, 200, getCachedOffers().offers);
+        return;
+      }
+      sendPrecompressed(req, res, getPublicOffersPayload(), "application/json; charset=utf-8", {
+        "Cache-Control": "public, no-cache",
+      });
       return;
     }
 
